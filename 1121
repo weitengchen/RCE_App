@@ -1,0 +1,1143 @@
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
+// Lucide Icons
+import { 
+  Plus, Trash2, FileText, ChevronDown, ChevronUp, Printer, HardHat, 
+  PieChart, List, FileClock, Scale, CalendarDays, Banknote, Copy, Check, 
+  Camera, Upload, Edit 
+} from 'lucide-react';
+// Firebase Imports
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, addDoc, onSnapshot, collection, query, serverTimestamp } from 'firebase/firestore';
+
+
+export default function RenovationApp() {
+  const CATEGORIES = ['保護/拆除', '泥作工程', '水電工程', '木作工程', '油漆工程', '鋁窗/玻璃', '空調/家電', '其他'];
+
+  // --- App States ---
+  const [items, setItems] = useState([
+    { id: 1, category: '保護/拆除', name: '全室地坪保護', specs: 'PP板+防潮布', unit: '坪', price: 600, quantity: 25 },
+    { id: 2, category: '保護/拆除', name: '舊有櫃體拆除', specs: '含清運', unit: '式', price: 12000, quantity: 1 },
+    { id: 3, category: '水電工程', name: '全室電線更新', specs: '太平洋 2.0mm', unit: '式', price: 45000, quantity: 1 },
+    { id: 4, category: '水電工程', name: '新增插座', specs: '國際牌星光系列', unit: '處', price: 2500, quantity: 10 },
+    { id: 5, category: '木作工程', name: '平釘天花板', specs: '日本麗仕矽酸鈣板', unit: '坪', price: 3800, quantity: 20 },
+    // 範例：泥作工程有項目，但總價為 0，應被過濾掉
+    { id: 6, category: '泥作工程', name: '磁磚保護墊', specs: '臨時保護', unit: '式', price: 0, quantity: 1 },
+    // 範例：油漆工程無項目，也會被過濾掉
+  ]);
+
+  const [viewMode, setViewMode] = useState('summary'); 
+  const [includeTax, setIncludeTax] = useState(true); 
+
+  // --- Firebase States ---
+  const [db, setDb] = useState(null);
+  const [currentUserId, setCurrentUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [photos, setPhotos] = useState([]); // 現場照片資料
+  const [uploadMessage, setUploadMessage] = useState(''); // 照片上傳狀態訊息
+
+  // --- Company Info (已改為 State) ---
+  const [companyInfo, setCompanyInfo] = useState({
+    name: "好室裝修設計有限公司",
+    taxId: '12345678',
+    address: '台北市大安區仁愛路三段 11 號',
+  });
+
+  const [clientInfo, setClientInfo] = useState({
+    name: '李先生/小姐',
+    address: '台北市信義區忠孝東路一段 88 號',
+    phone: '09XX-XXX-XXX',
+    idNumber: 'A123456789', 
+  });
+  
+  const [projectInfo, setProjectInfo] = useState({
+    startDate: new Date().toISOString().substring(0, 10),
+    durationDays: 45, 
+    warrantyMonths: 12, 
+  });
+
+  const [bankInfo, setBankInfo] = useState({
+    bankName: '臺灣銀行',
+    bankCode: '004',
+    accountName: companyInfo.name, // 初始值使用 companyInfo.name
+    accountNumber: '1234567890123',
+    branchName: '城中分行',
+  });
+  
+  // --- Utility Functions ---
+  const formatMoney = (num) => new Intl.NumberFormat('zh-TW', { style: 'currency', currency: 'TWD', minimumFractionDigits: 0 }).format(num);
+  const subTotal = useMemo(() => items.reduce((acc, item) => acc + (item.price * item.quantity), 0), [items]);
+  const taxAmount = Math.round(subTotal * 0.05);
+  const grandTotal = includeTax ? subTotal + taxAmount : subTotal;
+
+  // 1. 根據分類對項目進行分組
+  const groupedItems = useMemo(() => {
+    return items.reduce((groups, item) => {
+      const category = item.category || '其他';
+      if (!groups[category]) {
+        groups[category] = [];
+      }
+      groups[category].push(item);
+      return groups;
+    }, {});
+  }, [items]);
+  
+  // 2. 處理項目變動
+  const handleUpdateItem = useCallback((id, key, value) => {
+    setItems(prevItems => prevItems.map(item => 
+      item.id === id ? { ...item, [key]: key === 'price' || key === 'quantity' ? Number(value) || 0 : value } : item
+    ));
+  }, []);
+
+  // 處理新增項目 (接收 category 參數)
+  const handleAddItem = useCallback((category) => {
+    setItems(prevItems => [
+      ...prevItems,
+      { 
+        id: Date.now(), 
+        category: category || CATEGORIES[0], 
+        name: '新增項目名稱', 
+        specs: '', 
+        unit: '式', 
+        price: 0, 
+        quantity: 1 
+      }
+    ]);
+  }, [CATEGORIES]);
+
+  const handleDelete = useCallback((id) => {
+    setItems(prevItems => prevItems.filter(item => item.id !== id));
+  }, []);
+  
+  // 3. 處理客戶及公司資訊變動
+  const handleChangeClientInfo = useCallback((key, value) => {
+    setClientInfo(prev => ({ ...prev, [key]: value }));
+  }, []);
+  
+  const handleChangeProjectInfo = useCallback((key, value) => {
+    setProjectInfo(prev => ({ ...prev, [key]: value }));
+  }, []);
+  
+  const handleChangeBankInfo = useCallback((key, value) => {
+    setBankInfo(prev => ({ ...prev, [key]: value }));
+  }, []);
+  
+  // 新增：處理公司資訊變動
+  const handleChangeCompanyInfo = useCallback((key, value) => {
+    setCompanyInfo(prev => ({ ...prev, [key]: value }));
+  }, []);
+
+  // 4. 計算付款金額 (分四期)
+  const PaymentAmount = useMemo(() => {
+    const total = grandTotal;
+    // 假設四期：訂金30%, 備料款30%, 施工款30%, 驗收款10%
+    const phase1 = Math.round(total * 0.30);
+    const phase2 = Math.round(total * 0.30);
+    const phase3 = Math.round(total * 0.30);
+    // 確保總和精確
+    const phase4 = total - phase1 - phase2 - phase3;
+    return { phase1, phase2, phase3, phase4, total };
+  }, [grandTotal]);
+  
+  // 5. 工程排程計算
+  const addDays = (date, days) => {
+    const result = new Date(date);
+    result.setDate(result.getDate() + days);
+    return result.toISOString().substring(0, 10);
+  };
+
+  const initialPhases = [
+    { name: "合約簽訂與設計確認", duration: 5, description: "設計圖說確認、材料選色與估價單核對。" },
+    { name: "保護及拆除工程", duration: 7, description: "室內保護作業、舊有裝潢拆除、垃圾清運。" },
+    { name: "泥作/水電管線工程", duration: 10, description: "泥作打底、新設管線配置、給排水測試、冷氣拉管。" },
+    { name: "木作/隔間工程", duration: 15, description: "天花板、造型牆、櫃體結構製作。" },
+    { name: "油漆工程及收尾", duration: 8, description: "批土、磨平、油漆塗刷、燈具開關安裝。" },
+    { name: "清潔驗收及交屋", duration: 5, description: "全室清潔、設備功能測試、點交尾款。" }
+  ];
+
+  const projectSchedule = useMemo(() => {
+    let currentDate = projectInfo.startDate;
+    return initialPhases.map(phase => {
+      const startDate = currentDate;
+      const endDate = addDays(currentDate, phase.duration - 1); // -1 because start day is included
+      currentDate = addDays(currentDate, phase.duration);
+      return { ...phase, startDate, endDate };
+    });
+  }, [projectInfo.startDate]);
+  
+  // 複製到剪貼簿功能 (Bank Info 頁籤使用)
+  const [copyStatus, setCopyStatus] = useState({}); 
+  const handleCopyToClipboard = useCallback((textToCopy, key) => {
+    try {
+      const textArea = document.createElement("textarea");
+      textArea.value = textToCopy;
+      document.body.appendChild(textArea);
+      textArea.focus();
+      textArea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textArea);
+      
+      setCopyStatus(prev => ({ ...prev, [key]: true }));
+      setTimeout(() => setCopyStatus(prev => ({ ...prev, [key]: false })), 2000);
+    } catch (err) {
+      console.error('無法複製到剪貼簿:', err);
+    }
+  }, []);
+
+  // --- Firebase Initialization and Auth ---
+  useEffect(() => {
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    if (Object.keys(firebaseConfig).length === 0) {
+      console.error("Firebase config is missing.");
+      return;
+    }
+
+    try {
+      const app = initializeApp(firebaseConfig);
+      const firestoreDb = getFirestore(app);
+      const firebaseAuth = getAuth(app);
+      setDb(firestoreDb);
+
+      // Auth Listener
+      const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+        if (user) {
+          setCurrentUserId(user.uid);
+          setIsAuthReady(true);
+        } else {
+          try {
+            // 嘗試使用自定義 token 登入，否則匿名登入
+            if (initialAuthToken) {
+              await signInWithCustomToken(firebaseAuth, initialAuthToken);
+            } else {
+              await signInAnonymously(firebaseAuth);
+            }
+          } catch (error) {
+            console.error("Firebase Auth failed:", error);
+            setIsAuthReady(true); 
+          }
+        }
+      });
+      return () => unsubscribe();
+    } catch (e) {
+      console.error("Firebase initialization failed:", e);
+    }
+  }, []);
+
+  // --- Photo Listener ---
+  useEffect(() => {
+    if (!db || !isAuthReady) return;
+
+    // 公開數據路徑: /artifacts/{appId}/public/data/site_photos
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const collectionPath = `/artifacts/${appId}/public/data/site_photos`;
+    
+    try {
+      const q = query(collection(db, collectionPath));
+
+      const unsubscribe = onSnapshot(q, (snapshot) => {
+        const fetchedPhotos = [];
+        snapshot.forEach(doc => {
+          fetchedPhotos.push({ id: doc.id, ...doc.data() });
+        });
+        // 依時間戳記排序 (新的在前)
+        fetchedPhotos.sort((a, b) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0));
+        setPhotos(fetchedPhotos);
+        if (uploadMessage === '正在處理圖片並上傳...') setUploadMessage(''); // 清除載入中訊息
+      }, (error) => {
+        console.error("Firestore photo listener failed:", error);
+        setUploadMessage('載入現場照片失敗。');
+      });
+
+      return () => unsubscribe();
+    } catch (e) {
+      console.error("Error setting up photo listener:", e);
+      setUploadMessage('資料庫連線錯誤，無法載入照片。');
+    }
+  }, [db, isAuthReady]);
+
+
+  // 當公司名稱變動時，同步更新銀行戶名
+  useEffect(() => {
+    setBankInfo(prev => ({ ...prev, accountName: companyInfo.name }));
+  }, [companyInfo.name]); // 依賴於 companyInfo.name
+  
+  // --- Photo Upload Logic ---
+  // Helper to convert File to Base64
+  const fileToBase64 = (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = error => reject(error);
+      reader.readAsDataURL(file);
+    });
+  };
+  
+  const handlePhotoUpload = useCallback(async (event) => {
+    const file = event.target.files[0];
+    if (!file || !db || !currentUserId) {
+        if (event.target) event.target.value = null;
+        return;
+    }
+    
+    setUploadMessage('正在處理圖片並上傳...');
+    const MAX_SIZE = 500 * 1024; // 限制 Base64 縮圖儲存大小 (約 500KB)
+
+    // 檢查檔案大小
+    if (file.size > MAX_SIZE) { 
+        setUploadMessage('警告：圖片檔案過大 (' + Math.round(file.size / 1024) + 'KB)。為確保Firestore穩定性，請選擇小於 500KB 的圖片。');
+        if (event.target) event.target.value = null;
+        return;
+    }
+
+    try {
+      // 轉換為 Base64
+      const base64Image = await fileToBase64(file);
+      
+      const photoData = {
+          userId: currentUserId,
+          filename: file.name,
+          mimeType: file.type,
+          timestamp: serverTimestamp(),
+          base64Image: base64Image, 
+          note: '' 
+      };
+
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+      const collectionPath = `/artifacts/${appId}/public/data/site_photos`;
+      await addDoc(collection(db, collectionPath), photoData);
+      
+      setUploadMessage('照片已成功記錄！');
+      setTimeout(() => setUploadMessage(''), 3000);
+
+    } catch (error) {
+      console.error("照片上傳或儲存失敗:", error);
+      setUploadMessage(`照片處理失敗: ${error.message}`);
+    } finally {
+      if (event.target) event.target.value = null;
+    }
+  }, [db, currentUserId]);
+
+
+  // --- Banking Info Content Component ---
+  const BankingInfoContent = () => {
+      const fields = [
+      { label: '匯款戶名', value: bankInfo.accountName, key: 'accountName' },
+      { label: '銀行名稱', value: bankInfo.bankName, key: 'bankName' },
+      { label: '銀行代碼', value: bankInfo.bankCode, key: 'bankCode' },
+      { label: '分行名稱', value: bankInfo.branchName, key: 'branchName' },
+      { label: '帳號號碼', value: bankInfo.accountNumber, key: 'accountNumber' },
+    ];
+    
+    // 渲染單個資訊塊
+    const InfoBlock = ({ label, value, inputKey }) => (
+      <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
+        <label className="text-xs font-bold text-slate-400 mb-1 block">{label}</label>
+        <div className="flex items-center justify-between">
+          <input 
+            type="text"
+            value={value}
+            onChange={(e) => handleChangeBankInfo(inputKey, e.target.value)}
+            className="text-lg font-mono text-slate-800 font-bold border-none outline-none bg-transparent w-full"
+            readOnly={inputKey === 'accountName' && companyInfo.name === value} // Read-only if synced
+          />
+          <button 
+            onClick={() => handleCopyToClipboard(value, inputKey)}
+            className="flex items-center gap-1 p-2 bg-orange-500 text-white rounded-lg text-sm transition-all hover:bg-orange-600 shadow-md shadow-orange-500/30 w-24 justify-center"
+          >
+            {copyStatus[inputKey] ? (
+              <>
+                <Check size={16} /> 已複製
+              </>
+            ) : (
+              <>
+                <Copy size={16} /> 複製
+              </>
+            )}
+          </button>
+        </div>
+        {inputKey === 'accountName' && companyInfo.name === value && (
+           <p className="text-xs text-slate-400 mt-1">此戶名與公司名稱同步</p>
+        )}
+      </div>
+    );
+
+    return (
+      <div className="print:break-before-page">
+        <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-2 tracking-wider">
+          工程款項匯款資訊
+        </h1>
+        <h2 className="text-xl font-medium text-center text-slate-600 mb-8 border-b pb-4">
+          請依據工程款分期支付至指定帳戶
+        </h2>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-2xl mx-auto">
+          {fields.map(field => (
+            <InfoBlock 
+              key={field.key}
+              label={field.label}
+              value={field.value}
+              inputKey={field.key}
+            />
+          ))}
+        </div>
+        
+        <div className="mt-12 p-6 bg-yellow-50 rounded-xl border border-yellow-200 max-w-2xl mx-auto text-sm text-yellow-800">
+          <h3 className="font-bold text-lg mb-2">重要提醒：</h3>
+          <ul className="list-disc ml-4 space-y-2">
+            <li>請務必確認匯款戶名為 **{companyInfo.name}**，以確保款項無誤。</li>
+            <li>匯款完成後，請務必通知設計師或業務人員，並提供匯款證明，以便進行銷帳作業。</li>
+            <li>大額匯款請注意各銀行單筆限額。</li>
+          </ul>
+        </div>
+      </div>
+    );
+  };
+
+  // --- Contract Content Component ---
+  const ContractContent = () => (
+    <div className="print:break-before-page">
+      <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-6 tracking-wider">
+        建築物室內裝修—工程承攬契約書範本
+      </h1>
+      <div className="text-sm space-y-4 leading-relaxed">
+        <p>
+          立契約人：<span className="font-bold underline">{companyInfo.name}</span>（以下簡稱甲方）與 <span className="font-bold underline">{clientInfo.name}</span>（以下簡稱乙方），茲為辦理裝修工程，雙方同意訂立本契約，條款如下：
+        </p>
+
+        <h3 className="font-bold text-lg mt-6 mb-2 text-slate-700">第一條：工程標的</h3>
+        <p>工程地點：{clientInfo.address}</p>
+        <p>裝修範圍：以本契約所附之「詳細估價單」及「設計圖說」為準。</p>
+
+        <h3 className="font-bold text-lg mt-6 mb-2 text-slate-700">第二條：工程總價及付款方式</h3>
+        <p>
+          本工程總價為 <span className="text-red-600 font-extrabold text-xl">{formatMoney(grandTotal)}</span>。
+          此價格包含營業稅（{includeTax ? '是' : '否'}）。
+        </p>
+        <p>付款方式：工程款項分四期支付：</p>
+        <table className="w-full text-left border border-slate-300">
+          <thead>
+            <tr className="bg-slate-100">
+              <th className="p-2 border-r border-slate-300">期別</th>
+              <th className="p-2 border-r border-slate-300">名稱</th>
+              <th className="p-2 border-r border-slate-300">比例</th>
+              <th className="p-2">金額 (NTD)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td className="p-2 border-r border-slate-300">第一期</td>
+              <td className="p-2 border-r border-slate-300">訂金 (設計確認)</td>
+              <td className="p-2 border-r border-slate-300">30%</td>
+              <td className="p-2 font-mono">{formatMoney(PaymentAmount.phase1)}</td>
+            </tr>
+            <tr>
+              <td className="p-2 border-r border-slate-300">第二期</td>
+              <td className="p-2 border-r border-slate-300">備料款 (進場施工)</td>
+              <td className="p-2 border-r border-slate-300">30%</td>
+              <td className="p-2 font-mono">{formatMoney(PaymentAmount.phase2)}</td>
+            </tr>
+            <tr>
+              <td className="p-2 border-r border-slate-300">第三期</td>
+              <td className="p-2 border-r border-slate-300">中期款 (工程進度達 50%)</td>
+              <td className="p-2 border-r border-slate-300">30%</td>
+              <td className="p-2 font-mono">{formatMoney(PaymentAmount.phase3)}</td>
+            </tr>
+            <tr>
+              <td className="p-2 border-r border-slate-300">第四期</td>
+              <td className="p-2 border-r border-slate-300">驗收尾款 (工程完工驗收合格)</td>
+              <td className="p-2 border-r border-slate-300">10%</td>
+              <td className="p-2 font-mono">{formatMoney(PaymentAmount.phase4)}</td>
+            </tr>
+            <tr className="bg-slate-50 font-bold">
+              <td className="p-2" colSpan="3">總計</td>
+              <td className="p-2 font-mono text-red-600">{formatMoney(PaymentAmount.total)}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3 className="font-bold text-lg mt-6 mb-2 text-slate-700">第三條：工期</h3>
+        <p>本工程預定於 {projectInfo.startDate} 開工，總工期約 <span className="font-bold">{projectInfo.durationDays}</span> 日曆天。</p>
+        
+        <h3 className="font-bold text-lg mt-6 mb-2 text-slate-700">第四條：保固</h3>
+        <p>工程驗收合格後，非人為因素損壞，提供 <span className="font-bold">{projectInfo.warrantyMonths}</span> 個月保固服務。</p>
+
+        <h3 className="font-bold text-lg mt-6 mb-2 text-slate-700">第五條：爭議處理</h3>
+        <p>雙方如因本契約發生爭議，同意以誠信原則解決；未能和解者，得提請仲裁或訴訟。</p>
+
+        <div className="mt-12 pt-8 border-t border-slate-300 grid grid-cols-2 gap-12 text-base">
+          <div>
+            <h4 className="font-bold mb-4">甲方（承攬方）：</h4>
+            <p>公司名稱：{companyInfo.name}</p>
+            <p>統一編號：{companyInfo.taxId}</p>
+            <p>地　　址：{companyInfo.address}</p>
+            <p className="mt-8">簽名/蓋章：_________________________</p>
+          </div>
+          <div>
+            <h4 className="font-bold mb-4">乙方（定作方）：</h4>
+            <p>姓　　名：{clientInfo.name}</p>
+            <p>身分證號：{clientInfo.idNumber}</p>
+            <p>聯絡電話：{clientInfo.phone}</p>
+            <p className="mt-8">簽名/蓋章：_________________________</p>
+          </div>
+        </div>
+        <p className="text-xs text-center mt-12 text-slate-500">本契約一式兩份，甲乙雙方各執一份為憑。</p>
+      </div>
+    </div>
+  );
+
+  // --- Schedule Content Component ---
+  const ScheduleContent = () => (
+    <div className="print:break-before-page">
+      <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-2 tracking-wider">
+        工程進度追蹤表
+      </h1>
+      <h2 className="text-xl font-medium text-center text-slate-600 mb-8 border-b pb-4">
+        專案總工期：{projectInfo.durationDays} 天 (預計 {projectInfo.startDate} ~ {addDays(projectInfo.startDate, projectInfo.durationDays)})
+      </h2>
+      
+      <div className="space-y-6">
+        {projectSchedule.map((phase, index) => (
+          <div key={index} className="flex items-start bg-slate-50 p-4 rounded-xl shadow-md border-l-4 border-orange-500">
+            <div className="flex-shrink-0 w-10 h-10 bg-orange-500 text-white rounded-full flex items-center justify-center font-bold text-lg mr-4">
+              {index + 1}
+            </div>
+            <div className="flex-grow">
+              <h3 className="text-xl font-bold text-slate-900 mb-1">{phase.name}</h3>
+              <p className="text-sm text-slate-600 mb-2">
+                預計時程：<span className="font-mono text-base font-semibold">{phase.startDate}</span> 至 <span className="font-mono text-base font-semibold">{phase.endDate}</span> ({phase.duration} 天)
+              </p>
+              <p className="text-sm text-slate-500">{phase.description}</p>
+            </div>
+            <div className="flex-shrink-0 text-right">
+                <span className="inline-flex items-center rounded-full bg-blue-100 px-3 py-1 text-xs font-medium text-blue-700">
+                    <CalendarDays size={14} className="mr-1" />
+                    第 {index + 1} 期
+                </span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-12 p-6 bg-blue-50 rounded-xl border border-blue-200 text-sm text-blue-800">
+        <h3 className="font-bold text-lg mb-2">備註：</h3>
+        <ul className="list-disc ml-4 space-y-2">
+          <li>此為初步排程，實際工期將依現場情況、設計變更及材料供應情況調整。</li>
+          <li>重要里程碑如泥作完成、木作完工等，將會通知業主進行階段性確認。</li>
+        </ul>
+      </div>
+    </div>
+  );
+  
+  // --- Photo Content Component ---
+  const PhotoContent = () => {
+    const isReady = db && isAuthReady;
+
+    return (
+      <div className="print:break-before-page">
+        <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-2 tracking-wider">
+          工程現場照片記錄
+        </h1>
+        <h2 className="text-xl font-medium text-center text-slate-600 mb-8 border-b pb-4">
+          所有照片將即時儲存至雲端，供團隊成員查閱。
+        </h2>
+
+        {/* 上傳區塊 (列印隱藏) */}
+        <div className="flex space-x-4 mb-8 max-w-2xl mx-auto print:hidden">
+            {/* 拍照按鈕 (使用環境相機) */}
+            <button onClick={() => document.getElementById('cameraInput').click()} 
+                    disabled={!isReady}
+                    className={`flex-1 py-3 text-white font-semibold rounded-lg transition duration-150 flex items-center justify-center space-x-2 
+                      ${isReady ? 'bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-600/30' : 'bg-gray-400 cursor-not-allowed'}`}>
+                <Camera size={20} />
+                <span>拍照 (Camera)</span>
+            </button>
+            {/* 上傳檔案按鈕 */}
+            <button onClick={() => document.getElementById('fileInput').click()} 
+                    disabled={!isReady}
+                    className={`flex-1 py-3 text-white font-semibold rounded-lg transition duration-150 flex items-center justify-center space-x-2
+                      ${isReady ? 'bg-indigo-600 hover:bg-indigo-700 shadow-md shadow-indigo-600/30' : 'bg-gray-400 cursor-not-allowed'}`}>
+                <Upload size={20} />
+                <span>上傳照片</span>
+            </button>
+            
+            {/* 隱藏的檔案輸入框 */}
+            <input type="file" id="cameraInput" accept="image/*" capture="environment" className="hidden" onChange={handlePhotoUpload} />
+            <input type="file" id="fileInput" accept="image/*" className="hidden" onChange={handlePhotoUpload} />
+        </div>
+        
+        {/* 狀態訊息 (列印隱藏) */}
+        {uploadMessage && (
+            <div className={`text-center py-2 rounded-lg mb-4 text-sm max-w-2xl mx-auto print:hidden ${uploadMessage.includes('失敗') || uploadMessage.includes('警告') ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>
+                {uploadMessage}
+            </div>
+        )}
+
+        {/* 照片列表 */}
+        <h3 className="text-lg font-medium text-slate-700 mb-4 border-b pb-2">已記錄的照片 ({photos.length} 張)</h3>
+        {!isReady ? (
+             <div className="text-center py-10 text-slate-500">正在連接雲端服務...</div>
+        ) : (
+            <div id="photoList" className="grid grid-cols-2 md:grid-cols-3 gap-6">
+                {photos.length === 0 ? (
+                    <p className="text-gray-500 col-span-full text-center py-10">尚無照片記錄。請點擊上方按鈕開始上傳。</p>
+                ) : (
+                    photos.map(photo => {
+                        const dateStr = photo.timestamp ? new Date(photo.timestamp.toDate()).toLocaleString('zh-TW') : 'N/A';
+                        
+                        return (
+                            <div key={photo.id} className="bg-white rounded-xl shadow-md overflow-hidden border border-gray-200">
+                                <div className="h-40 bg-gray-100 flex items-center justify-center overflow-hidden">
+                                    {photo.base64Image 
+                                        ? <img src={photo.base64Image} alt={photo.filename} className="w-full h-full object-cover"/>
+                                        : <div className="p-4 text-center text-gray-500 text-xs">圖片載入失敗或無資料</div>
+                                    }
+                                </div>
+                                <div className="p-3 text-sm space-y-1">
+                                    <p className="font-semibold text-slate-800 truncate" title={photo.filename}>{photo.filename || '未命名照片'}</p>
+                                    <p className="text-xs text-slate-500">上傳者: {photo.userId.substring(0, 8)}...</p>
+                                    <p className="text-xs text-slate-500">時間: {dateStr}</p>
+                                </div>
+                            </div>
+                        );
+                    })
+                )}
+            </div>
+        )}
+      </div>
+    );
+  };
+
+  // --- Quote Item Row Component (用於詳細估價單) ---
+  const QuoteItemRow = ({ item }) => {
+    const total = item.price * item.quantity;
+    const [isEditing, setIsEditing] = useState(false);
+    
+    // 渲染模式：顯示值
+    const DisplayField = ({ value, className, onClick }) => (
+      <td className={`p-2 border-r border-slate-200 print:border-slate-400 ${className} truncate`} onClick={onClick}>
+        <div className="hover:bg-yellow-50 rounded-sm cursor-pointer min-h-[2rem] flex items-center justify-center md:justify-start">
+            {value} <Edit size={12} className="ml-1 text-slate-400 print:hidden" />
+        </div>
+      </td>
+    );
+
+    // 編輯模式：輸入框
+    const EditField = ({ value, name, type = 'text', className }) => (
+      <td className={`p-1 border-r border-slate-200 print:border-slate-400 ${className}`}>
+        <input
+          type={type}
+          value={value}
+          onChange={(e) => handleUpdateItem(item.id, name, e.target.value)}
+          onBlur={() => setIsEditing(false)}
+          className="w-full bg-yellow-100 border border-yellow-400 rounded-md p-1 text-sm outline-none focus:ring-2 focus:ring-yellow-500"
+          autoFocus
+        />
+      </td>
+    );
+
+    const commonProps = {
+        className: "text-sm",
+        onClick: () => setIsEditing(true)
+    };
+
+    return (
+      <tr className="border-b border-slate-200 print:border-slate-400 transition-colors hover:bg-slate-50/50 print:hover:bg-white">
+        
+        {/* 項目名稱 (可編輯) */}
+        {isEditing && (
+            <>
+                <EditField value={item.name} name="name" className="w-[20%]" />
+                <EditField value={item.specs} name="specs" className="w-[20%]" />
+                <EditField value={item.unit} name="unit" className="w-[10%] text-center" />
+                <EditField value={item.quantity} name="quantity" type="number" className="w-[10%] text-right font-mono" />
+                <EditField value={item.price} name="price" type="number" className="w-[15%] text-right font-mono" />
+            </>
+        )}
+        {!isEditing && (
+            <>
+                <DisplayField value={item.name} {...commonProps} className="font-medium text-slate-900 w-[20%]" />
+                <DisplayField value={item.specs} {...commonProps} className="text-slate-600 w-[20%]" />
+                <DisplayField value={item.unit} {...commonProps} className="text-center w-[10%]" />
+                <DisplayField value={item.quantity} {...commonProps} className="text-right font-mono w-[10%]" />
+                <DisplayField value={formatMoney(item.price)} {...commonProps} className="text-right font-mono w-[15%]" />
+            </>
+        )}
+        
+        {/* 總價 (非編輯) */}
+        <td className="p-2 border-r border-slate-200 print:border-slate-400 text-right font-bold text-orange-600 font-mono w-[15%] text-sm">
+          {formatMoney(total)}
+        </td>
+        
+        {/* 操作 (列印隱藏) */}
+        <td className="p-1 w-[10%] print:hidden text-center">
+          <button 
+            onClick={() => handleDelete(item.id)}
+            className="p-1 text-red-500 hover:bg-red-100 rounded-full transition-colors"
+            title="刪除此項目"
+          >
+            <Trash2 size={16} />
+          </button>
+        </td>
+      </tr>
+    );
+  };
+
+
+  // --- 報價總表：業主與專案資訊區塊 (Client Info Top Left) ---
+  const ClientAndProjectInfoBlock = () => (
+    <div className="mb-8 p-4 border border-slate-200 rounded-lg print:border print:p-2 print:mb-6 print:border-slate-400">
+      <h2 className="text-xl font-bold text-slate-800 mb-4 flex items-center gap-2">
+        <Scale size={20} className="text-blue-500" /> 專案與業主資訊
+      </h2>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+        
+        {/* 業主姓名 & 聯絡電話 */}
+        <div>
+          <span className="text-slate-500 mr-2">業主姓名：</span>
+          <input type="text" value={clientInfo.name} onChange={(e) => handleChangeClientInfo('name', e.target.value)} className="font-bold border-b border-dashed outline-none w-2/3 print:border-b print:border-solid" />
+        </div>
+        <div>
+          <span className="text-slate-500 mr-2">聯絡電話：</span>
+          <input type="text" value={clientInfo.phone} onChange={(e) => handleChangeClientInfo('phone', e.target.value)} className="font-bold border-b border-dashed outline-none w-2/3 print:border-b print:border-solid" />
+        </div>
+
+        {/* 施工地點 */}
+        <div className="col-span-1 md:col-span-2">
+          <span className="text-slate-500 mr-2">施工地點：</span>
+          <input type="text" value={clientInfo.address} onChange={(e) => handleChangeClientInfo('address', e.target.value)} className="font-bold border-b border-dashed outline-none w-4/5 print:border-b print:border-solid" />
+        </div>
+
+        {/* 開工日期, 預計工期, 保固期 */}
+        <div>
+          <span className="text-slate-500 mr-2">開工日期：</span>
+          <input type="date" value={projectInfo.startDate} onChange={(e) => handleChangeProjectInfo('startDate', e.target.value)} className="font-bold border-b border-dashed outline-none print:border-b print:border-solid" />
+        </div>
+        <div>
+          <span className="text-slate-500 mr-2">預計工期：</span>
+          <input type="number" value={projectInfo.durationDays} onChange={(e) => handleChangeProjectInfo('durationDays', e.target.value)} className="font-bold border-b border-dashed outline-none w-1/4 text-right print:border-b print:border-solid" />
+          <span className="ml-1 text-slate-500">天</span>
+        </div>
+        
+      </div>
+    </div>
+  );
+  
+  // --- 報價總表：承攬方資訊區塊 (Company Info Bottom) ---
+  const CompanyContactInfoBlock = () => (
+    <div className="mt-8 pt-4 border-t border-slate-300 print:border-t print:border-slate-400">
+      <h2 className="text-lg font-bold text-slate-800 mb-3 flex items-center gap-2">
+        <HardHat size={18} className="text-orange-500" /> 承攬方資訊 (報價公司)
+      </h2>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-sm text-slate-600">
+        
+        {/* 公司名稱 & 統一編號 */}
+        <div className="flex items-center">
+          <span className="text-slate-500 w-24">公司名稱：</span>
+          <input type="text" value={companyInfo.name} onChange={(e) => handleChangeCompanyInfo('name', e.target.value)} className="font-bold border-b border-dashed outline-none flex-grow print:border-b print:border-solid" />
+        </div>
+        <div className="flex items-center">
+          <span className="text-slate-500 w-24">統一編號：</span>
+          <input type="text" value={companyInfo.taxId} onChange={(e) => handleChangeCompanyInfo('taxId', e.target.value)} className="font-bold border-b border-dashed outline-none flex-grow print:border-b print:border-solid" />
+        </div>
+
+        {/* 公司地址 */}
+        <div className="col-span-1 md:col-span-2 flex items-center">
+          <span className="text-slate-500 w-24">地　　址：</span>
+          <input type="text" value={companyInfo.address} onChange={(e) => handleChangeCompanyInfo('address', e.target.value)} className="font-bold border-b border-dashed outline-none flex-grow print:border-b print:border-solid" />
+        </div>
+      </div>
+      <p className="text-xs text-right mt-4 text-slate-400">報價日期：{new Date().toISOString().substring(0, 10)}</p>
+    </div>
+  );
+
+
+  // --- Total Summary Component (共用) ---
+  // 此版本僅用於 DetailContent
+  const DetailTotalSummary = () => (
+    <div className="mt-10 p-6 border-2 border-slate-300 rounded-xl shadow-xl bg-white print:border-none print:shadow-none">
+      <div className="grid grid-cols-2 gap-4 text-right">
+        <div className="font-medium text-slate-700">工程款總計 (未稅)</div>
+        <div className="font-mono text-xl text-slate-900 font-bold">{formatMoney(subTotal)}</div>
+
+        <div className="font-medium text-slate-700 border-t pt-2">營業稅 (5%)</div>
+        <div className="font-mono text-lg text-slate-900 border-t pt-2 flex justify-end items-center">
+            {includeTax ? formatMoney(taxAmount) : (
+                <span className="text-red-500 font-normal text-sm">不包含</span>
+            )}
+            <button 
+                onClick={() => setIncludeTax(!includeTax)}
+                className="ml-3 p-1 rounded-full text-xs text-white transition-colors print:hidden"
+                style={{backgroundColor: includeTax ? '#10B981' : '#F87171'}}
+                title={includeTax ? "點擊取消包含營業稅" : "點擊包含營業稅"}
+            >
+                {includeTax ? '含稅' : '不含稅'}
+            </button>
+        </div>
+
+        <div className="col-span-2 border-t-2 border-orange-500 pt-4"></div>
+
+        <div className="font-extrabold text-2xl text-slate-900">合約總價 (含稅價)</div>
+        <div className="font-extrabold text-3xl text-orange-600 font-mono">
+          {formatMoney(grandTotal)}
+        </div>
+      </div>
+      
+      <div className="mt-6 text-sm text-center text-slate-500">
+        此報價單效期為 30 天，最終價格以雙方簽訂之工程合約為準。
+      </div>
+       {currentUserId && (
+          <div className="mt-4 text-xs text-center text-slate-400">
+             雲端用戶 ID: {currentUserId}
+          </div>
+       )}
+    </div>
+  );
+
+
+  // --- Summary Content Component (總表) ---
+  const SummaryContent = () => {
+    
+    // 篩選出有項目且總價大於零的類別，並維持 CATEGORIES 的定義順序
+    const filteredCategories = CATEGORIES.filter(category => {
+      const categoryItems = groupedItems[category] || [];
+      if (categoryItems.length === 0) return false;
+      const categoryTotal = categoryItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+      return categoryTotal > 0; // 排除總價為 0 的類別
+    });
+    
+    const hasActiveCategories = filteredCategories.length > 0;
+
+    // 獨立的總計行（放在表格下方）
+    const SummaryTotalRow = () => (
+      <div className="bg-slate-50 p-4 border border-slate-300 border-t-0 rounded-b-lg flex flex-col md:flex-row justify-between items-center print:border-t-0 print:border-slate-400">
+        <div className="flex flex-col text-sm text-slate-600 mb-2 md:mb-0">
+          <div className="flex items-center">
+            <span className="w-24 text-left">工程款總計 (未稅):</span>
+            <span className="font-mono font-bold text-slate-800 ml-2">{formatMoney(subTotal)}</span>
+          </div>
+          <div className="flex items-center mt-1">
+            <span className="w-24 text-left">營業稅 (5%):</span>
+            <span className={`font-mono font-bold ml-2 ${includeTax ? 'text-slate-800' : 'text-red-500'}`}>
+                {includeTax ? formatMoney(taxAmount) : '不包含'}
+            </span>
+            <button 
+                onClick={() => setIncludeTax(!includeTax)}
+                className="ml-3 px-2 py-0.5 rounded-full text-xs text-white transition-colors print:hidden shadow-md"
+                style={{backgroundColor: includeTax ? '#10B981' : '#F87171'}}
+                title={includeTax ? "點擊取消包含營業稅" : "點擊包含營業稅"}
+            >
+                {includeTax ? '含稅' : '不含稅'}
+            </button>
+          </div>
+        </div>
+        
+        {/* 合約總價 (含稅價) - 放大顯示 */}
+        <div className="flex flex-col items-end">
+          <span className="text-base font-bold text-slate-700">合約總價 (含稅價)</span>
+          <span className="font-extrabold text-4xl text-orange-600 font-mono">
+            {formatMoney(grandTotal)}
+          </span>
+        </div>
+      </div>
+    );
+
+
+    return (
+      <div className="print:break-before-page">
+        <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-6 tracking-wider">
+          {companyInfo.name} 裝修工程報價總表
+        </h1>
+        
+        {/* 1. 客戶與專案資訊 (移到上方) */}
+        <ClientAndProjectInfoBlock /> 
+        
+        {/* 2. 主要工程項目總價表格 */}
+        <div className="border border-slate-300 rounded-t-lg overflow-hidden shadow-md">
+          
+          {/* 表格標頭 */}
+          <table className="w-full text-left bg-white">
+            <thead>
+              <tr className="bg-slate-800 text-white uppercase text-sm font-semibold tracking-wider">
+                <th className="p-3 border-r border-slate-600 w-[60%] flex items-center gap-2">
+                  <PieChart size={18} /> 工程項目名稱
+                </th>
+                <th className="p-3 w-[40%] text-right">項目總價 (複價)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {/* 僅映射過濾後的類別 */}
+              {filteredCategories.map(category => {
+                const categoryItems = groupedItems[category] || [];
+                const categoryTotal = categoryItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+
+                return (
+                  <tr key={category} className="border-b border-slate-200 hover:bg-slate-50/50 print:hover:bg-white">
+                    <td className="p-3 font-medium text-slate-800 text-base">{category}</td>
+                    <td className="p-3 text-right font-bold text-lg text-orange-600 font-mono">
+                      {formatMoney(categoryTotal)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          
+          {/* 無項目時的提示 */}
+          {!hasActiveCategories && (
+              <div className="p-5 text-center text-slate-500 bg-white border-t border-slate-300 rounded-b-lg">
+                  目前沒有任何有費用的報價項目。請到「詳細估價單」頁籤新增項目。
+              </div>
+          )}
+        </div>
+
+        {/* 3. 總計區塊 (緊接在表格之後) */}
+        {hasActiveCategories && <SummaryTotalRow />}
+        
+        {/* 4. 報價公司資訊 (移到最底部) */}
+        <CompanyContactInfoBlock />
+
+        {currentUserId && (
+          <div className="mt-4 text-xs text-center text-slate-400 print:hidden">
+             雲端用戶 ID: {currentUserId}
+          </div>
+       )}
+      </div>
+    );
+  };
+
+  // --- Detail Content Component (詳細估價單) ---
+  const DetailContent = () => {
+      const [isAdding, setIsAdding] = useState(false);
+      const [selectedCategory, setSelectedCategory] = useState(CATEGORIES[0]);
+      
+      const handleAdd = () => {
+          handleAddItem(selectedCategory);
+          setIsAdding(false); // 成功新增後收起選單
+      };
+      
+      return (
+        <div>
+          <h1 className="text-3xl font-extrabold text-center text-slate-900 mb-6 tracking-wider">
+            詳細工程估價單
+          </h1>
+          
+          {/* 頂部新增項目選單 (列印隱藏) */}
+          <div className="flex justify-end mb-6 print:hidden relative z-10">
+              <div className="relative">
+                  <button
+                      onClick={() => setIsAdding(prev => !prev)}
+                      className="px-6 py-3 bg-indigo-600 text-white text-base rounded-xl flex items-center hover:bg-indigo-700 transition-colors shadow-lg shadow-indigo-600/30 font-bold"
+                  >
+                      <Plus size={18} className="mr-2" /> 新增項目到...
+                      {isAdding ? <ChevronUp size={16} className="ml-2" /> : <ChevronDown size={16} className="ml-2" />}
+                  </button>
+                  
+                  {/* 彈出選單 */}
+                  {isAdding && (
+                      <div className="absolute right-0 mt-2 w-64 bg-white border border-slate-200 rounded-lg shadow-xl p-3 space-y-2">
+                          <h4 className="text-xs font-semibold text-slate-500 uppercase mb-2 border-b pb-1">選擇工程類別</h4>
+                          <select
+                              value={selectedCategory}
+                              onChange={(e) => setSelectedCategory(e.target.value)}
+                              className="w-full p-2 border border-slate-300 rounded-lg text-sm focus:ring-indigo-500 focus:border-indigo-500"
+                          >
+                              {CATEGORIES.map(category => (
+                                  <option key={category} value={category}>{category}</option>
+                              ))}
+                          </select>
+                          <button
+                              onClick={handleAdd}
+                              className="w-full py-2 bg-emerald-500 text-white rounded-lg text-sm font-semibold hover:bg-emerald-600 transition-colors flex items-center justify-center mt-2"
+                          >
+                              <Plus size={16} className="mr-1" /> 新增至 {selectedCategory}
+                          </button>
+                      </div>
+                  )}
+              </div>
+          </div>
+          
+          {/* 工程項目列表 */}
+          <div className="space-y-8">
+            {CATEGORIES.map(category => {
+              const categoryItems = groupedItems[category] || [];
+              const categoryTotal = categoryItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+              
+              return (
+                <div key={category} className="border border-slate-300 rounded-lg overflow-hidden shadow-md">
+                  
+                  {/* 類別標題 */}
+                  <div className="bg-orange-500 text-white p-3 flex justify-between items-center">
+                    <h3 className="text-lg font-bold flex items-center gap-2">
+                      <HardHat size={18} /> {category}
+                    </h3>
+                    <span className="text-xl font-extrabold font-mono">{formatMoney(categoryTotal)}</span>
+                  </div>
+                  
+                  {/* 表格標頭 */}
+                  <table className="w-full text-left bg-white">
+                    <thead>
+                      <tr className="bg-slate-100 text-slate-600 uppercase text-xs font-semibold tracking-wider">
+                        <th className="p-2 border-r border-slate-200 w-[20%]">項目名稱</th>
+                        <th className="p-2 border-r border-slate-200 w-[20%]">規格說明</th>
+                        <th className="p-2 border-r border-slate-200 w-[10%] text-center">單位</th>
+                        <th className="p-2 border-r border-slate-200 w-[10%] text-right">數量</th>
+                        <th className="p-2 border-r border-slate-200 w-[15%] text-right">單價</th>
+                        <th className="p-2 border-r border-slate-200 w-[15%] text-right">小計</th>
+                        <th className="p-2 w-[10%] print:hidden text-center">刪除</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {categoryItems.length === 0 && (
+                          <tr>
+                              <td colSpan="7" className="p-4 text-center text-slate-400 text-sm">此類別目前沒有項目。</td>
+                          </tr>
+                      )}
+                      {categoryItems.map(item => (
+                        <QuoteItemRow key={item.id} item={item} />
+                      ))}
+                      
+                      {/* 移除原本的 新增項目按鈕 */}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })}
+          </div>
+          
+          {/* 詳細估價單的總計區塊 (仍放在最底部) */}
+          <DetailTotalSummary />
+        </div>
+      );
+  };
+
+
+  // --- Main Render Logic ---
+  return (
+    <div className="min-h-screen bg-slate-100 text-slate-800 font-sans pb-20 print:bg-white print:pb-0">
+      
+      {/* 頂部導航 (列印隱藏) */}
+      <div className="bg-slate-900 text-white sticky top-0 z-30 shadow-lg print:hidden">
+        <div className="max-w-4xl mx-auto p-4">
+          <div className="flex justify-between items-center">
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-orange-500 rounded-lg shadow-orange-500/20 shadow-lg">
+                <HardHat size={24} />
+              </div>
+              <div>
+                <h1 className="text-lg font-bold">工程文件系統</h1>
+                <p className="text-xs text-slate-400">Quote & Contract</p>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button 
+                onClick={() => window.print()}
+                className="flex items-center gap-2 px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded-full text-sm transition-colors"
+              >
+                <Printer size={16} /> 列印/PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="max-w-4xl mx-auto p-4 print:p-0 print:w-full print:max-w-none">
+        
+        {/* 切換頁籤 (列印隱藏) */}
+        <div className="flex justify-center my-6 print:hidden">
+          <div className="bg-white p-1 rounded-xl shadow-sm border border-slate-200 inline-flex flex-wrap gap-2 md:gap-0">
+            {/* ... 其他按鈕 ... */}
+            <button
+              onClick={() => setViewMode('summary')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${viewMode === 'summary' ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
+            >
+              <PieChart size={16} /> 報價總表
+            </button>
+            <button
+              onClick={() => setViewMode('details')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${viewMode === 'details' ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
+            >
+              <List size={16} /> 詳細估價單
+            </button>
+             <button
+              onClick={() => setViewMode('contract')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${viewMode === 'contract' ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
+            >
+              <FileClock size={16} /> 工程合約書
+            </button>
+             <button
+              onClick={() => setViewMode('schedule')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${viewMode === 'schedule' ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
+            >
+              <CalendarDays size={16} /> 工程進度表
+            </button>
+             <button
+              onClick={() => setViewMode('banking')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${viewMode === 'banking' ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
+            >
+              <Banknote size={16} /> 匯款資訊
+            </button>
+            {/* 新增 現場照片 按鈕 */}
+            <button
+              onClick={() => setViewMode('photos')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 transition-all ${viewMode === 'photos' ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
+            >
+              <Camera size={16} /> 現場照片
+            </button>
+          </div>
+        </div>
+
+        {/* 紙張區域 */}
+        <div className="bg-white shadow-xl print:shadow-none min-h-[297mm] p-8 print:p-8">
+          
+          {/* 總表視圖 (Summary View) */}
+          {(viewMode === 'summary' || (window.matchMedia('print').matches && viewMode === 'summary')) && (
+             <div className={viewMode === 'summary' ? 'block' : 'hidden print:block'}>
+              <SummaryContent />
+             </div>
+          )}
+
+
+          {/* 詳細估價單視圖 (Detail View) */}
+          {(viewMode === 'details' || (window.matchMedia('print').matches && viewMode === 'details')) && (
+             <div className={viewMode === 'details' ? 'block' : 'hidden print:block'}>
+              <DetailContent />
+             </div>
+          )}
+          
+          {/* 工程合約書視圖 (Contract View) */}
+          {(viewMode === 'contract' || (window.matchMedia('print').matches && viewMode === 'contract')) && (
+             <div className={viewMode === 'contract' ? 'block' : 'hidden print:block print:break-before-page'}>
+              <ContractContent />
+             </div>
+          )}
+
+          {/* 工程進度表視圖 (Schedule View) */}
+          {(viewMode === 'schedule' || (window.matchMedia('print').matches && viewMode === 'schedule')) && (
+             <div className={viewMode === 'schedule' ? 'block' : 'hidden print:block print:break-before-page'}>
+              <ScheduleContent />
+             </div>
+          )}
+          
+          {/* 匯款資訊視圖 (Banking View) */}
+          {(viewMode === 'banking' || (window.matchMedia('print').matches && viewMode === 'banking')) && (
+             <div className={viewMode === 'banking' ? 'block' : 'hidden print:block print:break-before-page'}>
+              <BankingInfoContent />
+             </div>
+          )}
+          
+          {/* 現場照片視圖 (Photos View) */}
+          {(viewMode === 'photos' || (window.matchMedia('print').matches && viewMode === 'photos')) && (
+             <div className={viewMode === 'photos' ? 'block' : 'hidden print:block print:break-before-page'}>
+              <PhotoContent />
+             </div>
+          )}
+
+
+        </div>
+      </div>
+    </div>
+  );
+}
